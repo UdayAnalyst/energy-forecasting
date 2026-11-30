@@ -31,6 +31,8 @@ import json
 import logging
 import os
 import traceback
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 import joblib
@@ -61,6 +63,10 @@ LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
 ISONE_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"   # written every hour by scraper-isone
+# Uday's v5: other weather models (ECMWF, GFS, ICON, GEM) from Open-Meteo, averaged with the NWS forecast
+OPEN_METEO_URL = os.getenv("OPEN_METEO_URL", "https://api.open-meteo.com/v1/forecast")
+OPEN_METEO_VARS = {"temperature_2m": "temp_f", "dew_point_2m": "dewpoint_f", "relative_humidity_2m": "rel_humidity_pct",
+                   "wind_speed_10m": "wind_speed_mph", "cloud_cover": "cloud_cover_pct"}
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -298,6 +304,36 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
 
 
 
+def open_meteo_weather(cfg):
+    """Uday's v5: hourly weather at Bradley from several weather models (Open-Meteo), averaged across models.
+    Covers the last 3 days and the next 3, indexed by UTC hour, same units as the NWS table (F, mph, %)."""
+    models = cfg.get("models", ["ecmwf_ifs025", "gfs_seamless", "icon_seamless", "gem_seamless"])
+    params = {"latitude": BDL_LAT, "longitude": BDL_LON, "hourly": ",".join(OPEN_METEO_VARS), "models": ",".join(models),
+              "temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "timezone": "UTC", "past_days": 3, "forecast_days": 3}
+    with urllib.request.urlopen(OPEN_METEO_URL + "?" + urllib.parse.urlencode(params), timeout=20) as response:
+        hourly = json.loads(response.read().decode())["hourly"]
+    out = pd.DataFrame(index=pd.DatetimeIndex(pd.to_datetime(hourly["time"], utc=True)))
+    for var, column in OPEN_METEO_VARS.items():
+        series = [np.asarray(hourly[k], dtype=float) for k in hourly if k == var or k.startswith(var + "_")]
+        if len(series) == 0:
+            out[column] = np.nan
+            continue
+        stack = np.vstack(series)
+        have = (~np.isnan(stack)).sum(axis=0)
+        out[column] = np.where(have > 0, np.nansum(stack, axis=0) / np.maximum(have, 1), np.nan)
+    return out
+
+
+def blend_weather(nws, other, weight):
+    """Average the NWS forecast with the other models' average (weight = share of the other models). An hour only one of
+    them covers keeps that one, so a missing source never leaves a hole."""
+    idx = nws.index.union(other.index)
+    a = nws[WEATHER].reindex(idx).astype(float)
+    b = other[WEATHER].reindex(idx).astype(float)
+    mixed = (1 - weight) * a + weight * b
+    return mixed.where(a.notna() & b.notna(), a.fillna(b))
+
+
 def apply_isone_blend(bucket, blend, targets, low, preds, high, now):
     """Uday's v3: blend ISO New England's own Connecticut forecast into the expected value, then set the 80% range from
     the blend's past misses. Card: "isone_blend": {"weight": 0.9, "low_offsets_mw": [4 values], "high_offsets_mw": [4]},
@@ -350,12 +386,24 @@ def run_once(dry_run: bool = False) -> dict:
     this_hour = pd.Timestamp(now).floor("h")
     targets = pd.date_range(this_hour + pd.Timedelta(hours=1), periods=HOURS_AHEAD, freq="h")
     weather = latest_weather(forecasts)
+    weather_info = {}
+    if card.get("weather_blend"):
+        try:                     # Uday's v5: a failed download keeps the NWS forecast alone
+            other = open_meteo_weather(card["weather_blend"])
+            weather = blend_weather(weather, other, float(card["weather_blend"].get("weight", 0.5)))
+            weather_info = {"weather_blend": "nws+open_meteo", "open_meteo_hours": int(other["temp_f"].notna().sum())}
+        except Exception as err:
+            weather_info = {"weather_blend": "nws_only", "weather_blend_error": str(err)[:200]}
     X = make_features(targets, weather, load)
 
     # Honest gap filling (rare): a missing weather value takes its neighbor; a missing yesterday load takes the newest load
     filled_weather = int(X[WEATHER].isna().sum().sum())
     X[WEATHER] = X[WEATHER].interpolate(limit_direction="both")
     filled_load = int(X["load_yesterday_mw"].isna().sum())
+    if card.get("yesterday_fill") == "two_days_ago":
+        # Uday's v5: live load arrives ~2 h late, so the last hours have no "yesterday" yet: use the same hour two days ago
+        two_days = load.reindex(targets - pd.Timedelta(hours=48)).values
+        X["load_yesterday_mw"] = np.where(X["load_yesterday_mw"].isna(), two_days, X["load_yesterday_mw"])
     X["load_yesterday_mw"] = X["load_yesterday_mw"].fillna(float(load.iloc[-1]))
     if X[WEATHER].isna().any().any():
         return {"status": "no_weather_data", "message": "The weather forecast does not cover the next 24 hours yet."}
@@ -414,6 +462,7 @@ def run_once(dry_run: bool = False) -> dict:
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
     summary.update(blend_info)
+    summary.update(weather_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
