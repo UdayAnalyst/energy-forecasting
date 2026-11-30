@@ -60,6 +60,7 @@ LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
+ISONE_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"   # written every hour by scraper-isone
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -246,6 +247,35 @@ def pooled_range(bucket, card, targets, load, nws_weather, now):
     return low, expected, high, info
 
 
+
+def apply_isone_blend(bucket, blend, targets, low, preds, high, now):
+    """Uday's v3: blend ISO New England's own Connecticut forecast into the expected value, then set the 80% range from
+    the blend's past misses. Card: "isone_blend": {"weight": 0.9, "low_offsets_mw": [4 values], "high_offsets_mw": [4]},
+    one offset per block of hours ahead (1-6, 7-12, 13-18, 19-24). Only ISO versions published BEFORE now are used.
+    Any hour with no ISO forecast keeps the model's own low, expected and high, so a missed scrape never costs an hour."""
+    iso = read_csv(bucket, ISONE_KEY)
+    if iso is None or len(iso) == 0:
+        return low, preds, high, {"isone_blend_hours": 0, "isone_blend_note": "no ISO forecast file"}
+    iso["issued_at_utc"] = pd.to_datetime(iso["issued_at_utc"], utc=True)
+    iso["target_hour_utc"] = pd.to_datetime(iso["target_hour_utc"], utc=True)
+    iso = iso[iso["issued_at_utc"] <= pd.Timestamp(now)].dropna(subset=["isone_forecast_mw"])
+    newest = iso.sort_values("issued_at_utc").drop_duplicates("target_hour_utc", keep="last").set_index("target_hour_utc")
+    iso_mw = newest["isone_forecast_mw"].reindex(pd.DatetimeIndex(targets)).values.astype(float)
+    weight = float(blend.get("weight", 0.9))
+    low_off = np.array(blend["low_offsets_mw"], dtype=float)
+    high_off = np.array(blend["high_offsets_mw"], dtype=float)
+    block = np.minimum(np.arange(len(targets)) // 6, len(low_off) - 1)      # targets are 1, 2, ... 24 hours ahead
+    have = ~np.isnan(iso_mw)
+    blended = weight * iso_mw + (1 - weight) * preds
+    new_preds = np.where(have, blended, preds)
+    new_low = np.where(have, blended + low_off[block], low)
+    new_high = np.where(have, blended + high_off[block], high)
+    new_low = np.minimum(new_low, new_preds)
+    new_high = np.maximum(new_high, new_preds)
+    return new_low, new_preds, new_high, {"isone_blend_hours": int(have.sum()), "isone_blend_weight": weight,
+                                          "isone_issued_at_utc": str(iso["issued_at_utc"].max())}
+
+
 def run_once(dry_run: bool = False) -> dict:
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
     if not bucket.blob(MODEL_KEY).exists():
@@ -299,6 +329,12 @@ def run_once(dry_run: bool = False) -> dict:
     except Exception as err:
         low, high, range_method = None, None, "error"
         range_error = str(err)[:300]
+    blend_info = {}
+    if low is not None and card.get("isone_blend"):
+        try:                     # Uday's v3: a broken blend falls back to the model's own range
+            low, preds, high, blend_info = apply_isone_blend(bucket, card["isone_blend"], targets, low, preds, high, now)
+        except Exception as err:
+            blend_info = {"isone_blend_error": str(err)[:200]}
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
@@ -318,6 +354,7 @@ def run_once(dry_run: bool = False) -> dict:
                "range_error": range_error,
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
+    summary.update(blend_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
