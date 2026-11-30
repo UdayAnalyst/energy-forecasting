@@ -98,6 +98,55 @@ def make_features(hours_utc, weather, load):
 # ----------------------------------------------------------------------------------------------------------------
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# Uday's v4 extra inputs (research: recency effect, weekly seasonality, solar, holidays, drift). Used only when the
+# card's "features" lists them, so an older card builds exactly the original 11 inputs. Same code in the notebook.
+# ----------------------------------------------------------------------------------------------------------------
+EXTRA_FEATURES = ["temp_avg24", "temp_lag3", "temp_minus_yday", "load_lastweek_mw", "sun", "solar_est", "near_holiday",
+                  "doy_sin", "doy_cos", "trend_days"]
+BDL_LAT, BDL_LON = 41.94, -72.68
+
+
+def sun_height(hours_utc):
+    """sin(solar elevation) at Bradley in the middle of each hour, 0 at night (NOAA solar-position formulas)."""
+    t = pd.DatetimeIndex(hours_utc) + pd.Timedelta(minutes=30)
+    doy = np.asarray(t.dayofyear, dtype=float)
+    hr = np.asarray(t.hour, dtype=float) + np.asarray(t.minute, dtype=float) / 60
+    g = 2 * np.pi / 365 * (doy - 1 + (hr - 12) / 24)
+    decl = (0.006918 - 0.399912 * np.cos(g) + 0.070257 * np.sin(g) - 0.006758 * np.cos(2 * g) + 0.000907 * np.sin(2 * g)
+            - 0.002697 * np.cos(3 * g) + 0.00148 * np.sin(3 * g))
+    eqt = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g) - 0.014615 * np.cos(2 * g)
+                    - 0.040849 * np.sin(2 * g))
+    hour_angle = np.radians((hr * 60 + eqt + 4 * BDL_LON) / 4 - 180)
+    lat = np.radians(BDL_LAT)
+    return np.clip(np.sin(lat) * np.sin(decl) + np.cos(lat) * np.cos(decl) * np.cos(hour_angle), 0, None)
+
+
+def add_extra_features(X, hours_utc, weather, load):
+    """Adds EXTRA_FEATURES to X. weather: table indexed by UTC hour with the WEATHER columns (past AND future hours).
+    A value that cannot be computed stays NaN; the boosted models handle missing values natively."""
+    idx = pd.DatetimeIndex(hours_utc)
+    full = pd.date_range(idx.min() - pd.Timedelta(hours=48), idx.max(), freq="h")
+    temp = weather["temp_f"].reindex(full).interpolate(limit_direction="both", limit=6)
+    X = X.copy()
+    X["temp_avg24"] = temp.rolling(24, min_periods=12).mean().shift(1).reindex(idx).values
+    X["temp_lag3"] = temp.reindex(idx - pd.Timedelta(hours=3)).values
+    X["temp_minus_yday"] = temp.reindex(idx).values - temp.reindex(idx - pd.Timedelta(hours=24)).values
+    X["load_lastweek_mw"] = load.reindex(idx - pd.Timedelta(hours=168)).values
+    X["sun"] = sun_height(idx)
+    cloud = weather["cloud_cover_pct"].reindex(idx).interpolate(limit_direction="both").values
+    X["solar_est"] = X["sun"].values * (1 - np.clip(cloud, 0, 100) / 100)
+    local = idx.tz_convert("America/New_York")
+    day = local.tz_localize(None).normalize()
+    holidays = USFederalHolidayCalendar().holidays(start="2020-01-01", end="2030-12-31")
+    X["near_holiday"] = np.asarray(day.isin(holidays - pd.Timedelta(days=1)) | day.isin(holidays + pd.Timedelta(days=1)), dtype=int)
+    X["doy_sin"] = np.sin(2 * np.pi * local.dayofyear / 365.25)
+    X["doy_cos"] = np.cos(2 * np.pi * local.dayofyear / 365.25)
+    X["trend_days"] = (idx - pd.Timestamp("2023-01-01", tz="UTC")).days.values / 365.0
+    return X
+# ----------------------------------------------------------------------------------------------------------------
+
+
 def read_csv(bucket, key):
     blob = bucket.blob(key)
     if not blob.exists():
@@ -181,9 +230,10 @@ def forest_range(bucket, card, X):
     if not bucket.blob(QRF_MODEL_KEY).exists():
         raise ValueError("Your model card says " + str(card.get("range_method")) + ", but energy/models/model_qrf.joblib is missing.")
     model = joblib.load(io.BytesIO(bucket.blob(QRF_MODEL_KEY).download_as_bytes()))
-    q = np.asarray(model.predict(X[FEATURES]), dtype=float)
+    cols = card.get("features", FEATURES) if all(c in X.columns for c in card.get("features", FEATURES)) else FEATURES
+    q = np.asarray(model.predict(X[cols]), dtype=float)
     if q.ndim != 2 or q.shape[1] != 3:
-        q = np.asarray(model.predict(X[FEATURES], quantiles=[0.1, 0.5, 0.9]), dtype=float)
+        q = np.asarray(model.predict(X[cols], quantiles=[0.1, 0.5, 0.9]), dtype=float)
     q = np.sort(q, axis=1)
     low = q[:, 0]
     expected = q[:, 1]
@@ -312,6 +362,11 @@ def run_once(dry_run: bool = False) -> dict:
 
     preds = model.predict(X[FEATURES])
     range_error = ""
+    if any(c in EXTRA_FEATURES for c in card.get("features", [])):
+        try:                     # Uday's v4 inputs; if they fail, the blend below still gives a full ISO-based range
+            X = add_extra_features(X, targets, weather, load)
+        except Exception as err:
+            range_error = "extra features: " + str(err)[:200]
     pool_info = {}
     try:                         # a broken range never costs you your expected-value forecast
         if str(card.get("range_method", "none")) in ["range_model", "quantile_forest"]:
@@ -330,11 +385,15 @@ def run_once(dry_run: bool = False) -> dict:
         low, high, range_method = None, None, "error"
         range_error = str(err)[:300]
     blend_info = {}
-    if low is not None and card.get("isone_blend"):
+    if card.get("isone_blend"):
+        if low is None:          # the range model failed: fall back to an ISO-based range around ISO + the old model
+            low, high = np.array(preds, dtype=float), np.array(preds, dtype=float)
         try:                     # Uday's v3: a broken blend falls back to the model's own range
             low, preds, high, blend_info = apply_isone_blend(bucket, card["isone_blend"], targets, low, preds, high, now)
         except Exception as err:
             blend_info = {"isone_blend_error": str(err)[:200]}
+        if range_method == "error" and blend_info.get("isone_blend_hours", 0) > 0:
+            range_method = str(card.get("range_method", "range_model"))   # the ISO fallback gave a full range
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
