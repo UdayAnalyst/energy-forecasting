@@ -362,6 +362,29 @@ def apply_isone_blend(bucket, blend, targets, low, preds, high, now):
                                           "isone_issued_at_utc": str(iso["issued_at_utc"].max())}
 
 
+def short_lead_bias(history, load, now, version):
+    """Estimate the one-hour error using actuals available at the forecast cutoff."""
+    if history is None or history.empty:
+        return 0.0
+    rows = history.loc[(history["model_version"] == version) & (history["lead_hours"] == 1)].copy()
+    rows["issued_at_utc"] = pd.to_datetime(rows["issued_at_utc"], utc=True, format="mixed")
+    rows["target_hour_utc"] = pd.to_datetime(rows["target_hour_utc"], utc=True, format="mixed")
+    targets = rows["target_hour_utc"]
+    rows = rows.loc[
+        (rows["issued_at_utc"] < now)
+        & (targets <= now - pd.Timedelta(hours=2))
+        & (targets >= now - pd.Timedelta(hours=48))
+    ].sort_values("issued_at_utc").drop_duplicates("target_hour_utc", keep="last")
+    applied = rows.get("short_lead_bias_applied_mw")
+    if applied is None:
+        applied = 0.0
+    else:
+        applied = applied.fillna(0.0)
+    residual = rows["target_hour_utc"].map(load[~load.index.duplicated(keep="last")]) - rows["predicted_load_mw"] + applied
+    residual = residual.replace([np.inf, -np.inf], np.nan).dropna()
+    return float(np.clip(residual.median(), -120, 120)) if len(residual) >= 8 else 0.0
+
+
 def run_once(dry_run: bool = False) -> dict:
     bucket = storage.Client(project=PROJECT_ID).bucket(GCS_BUCKET)
     if not bucket.blob(MODEL_KEY).exists():
@@ -445,6 +468,18 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
+    # The rolling correction was validated for this v5 model and its one-hour lead.
+    bias = 0.0
+    history = None
+    if model_version == "2026-11-30T18:49:17Z":
+        try:
+            history = read_csv(bucket, MASTER_KEY)
+            bias = short_lead_bias(history, load, pd.Timestamp(now), model_version)
+        except Exception as err:
+            logging.warning("One-hour bias estimate unavailable: %s", err)
+    bias_column = np.zeros(len(preds))
+    bias_column[0] = bias
+    low, preds, high = low + bias_column, preds + bias_column, high + bias_column
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
@@ -462,7 +497,9 @@ def run_once(dry_run: bool = False) -> dict:
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
     summary.update(blend_info)
+    out["short_lead_bias_applied_mw"] = bias_column
     summary.update(weather_info)
+    summary["short_lead_bias_applied_mw"] = bias
     if dry_run:
         summary["dry_run"] = True
         return summary
@@ -470,7 +507,7 @@ def run_once(dry_run: bool = False) -> dict:
     csv_text = out.to_csv(index=False)
     bucket.blob(LATEST_KEY).upload_from_string(csv_text, content_type="text/csv")
     bucket.blob(f"{HISTORY_PREFIX}/{now.strftime('%Y%m%dT%H%M%SZ')}.csv").upload_from_string(csv_text, content_type="text/csv")
-    old = read_csv(bucket, MASTER_KEY)
+    old = history if history is not None else read_csv(bucket, MASTER_KEY)
     master = out if old is None else pd.concat([old, out], ignore_index=True)
     bucket.blob(MASTER_KEY).upload_from_string(master.to_csv(index=False), content_type="text/csv")
     summary["latest_key"] = LATEST_KEY
